@@ -189,24 +189,28 @@ export class customersSilemaService {
     }
   }
   async actualizarCustomer(accion, customer, token, database, companyID, tenant, entorno) {
+    // Comprobar también los códigos recibidos por un vínculo existente.
+    const sqlCheckProtected = `
+      SELECT TOP 1 Motivo
+      FROM (
+        SELECT 'ParamsHw' AS Motivo
+        FROM ParamsHw
+        WHERE Codi = ${customer.Codi}
+
+        UNION ALL
+
+        SELECT 'location' AS Motivo
+        FROM BC_SincroIds
+        WHERE TipoDato = 'location'
+          AND CONVERT(varchar(50), IdHit) = CONVERT(varchar(50), ${customer.Codi})
+      ) protectedCodes`;
+    const queryProtected = await this.sql.runSql(sqlCheckProtected, database);
+    if ('error' in queryProtected && queryProtected.error) {
+      // Interrumpir el procesamiento de este cliente, incluidos los demás candidatos por NIF.
+      throw new Error(`No se pudo comprobar la protección del Codi ${customer.Codi}: ${queryProtected.details}`);
+    }
+
     try {
-      // Última barrera de seguridad: aunque el Codi llegue por un vínculo antiguo o por
-      // otra ruta, nunca actualizamos como customer una tienda ni un location.
-      let sqlCheckProtected = `
-        SELECT TOP 1 Motivo
-        FROM (
-          SELECT 'ParamsHw' AS Motivo
-          FROM ParamsHw
-          WHERE Codi = ${customer.Codi}
-
-          UNION ALL
-
-          SELECT 'location' AS Motivo
-          FROM BC_SincroIds
-          WHERE TipoDato = 'location'
-            AND CONVERT(varchar(50), IdHit) = CONVERT(varchar(50), ${customer.Codi})
-        ) protectedCodes`;
-      let queryProtected = await this.sql.runSql(sqlCheckProtected, database);
       if (queryProtected.recordset.length > 0) {
         console.log(`El Codi ${customer.Codi} está protegido como ${queryProtected.recordset[0].Motivo}. Se omite el update de datos de cliente.`);
         await this.marcaProcesado(customer.IdBc, token, companyID, tenant, entorno);
