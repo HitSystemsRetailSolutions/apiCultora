@@ -85,8 +85,20 @@ export class customersSilemaService {
         let querySincro = await this.sql.runSql(sqlSincroIds, database);
         try {
           if (querySincro.recordset.length == 0) {
-            // Buscamos todos los clientes candidatos para este NIF (ignorando tiendas)
-            let sqlFindCandidates = `SELECT Codi FROM clients WHERE Nif = '${customer.Nif}' AND Codi NOT IN (SELECT Codi FROM ParamsHw)`;
+            // Buscamos todos los clientes candidatos para este NIF, ignorando tiendas y locations.
+            // Los locations comparten el NIF de la empresa y no deben actualizarse con los datos
+            // de un customer que tenga ese mismo NIF.
+            let sqlFindCandidates = `
+              SELECT c.Codi
+              FROM clients c
+              WHERE c.Nif = '${customer.Nif}'
+                AND c.Codi NOT IN (SELECT Codi FROM ParamsHw)
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM BC_SincroIds s
+                  WHERE s.TipoDato = 'location'
+                    AND CONVERT(varchar(50), s.IdHit) = CONVERT(varchar(50), c.Codi)
+                )`;
             let queryCandidates = await this.sql.runSql(sqlFindCandidates, database);
             let candidateCodes = queryCandidates.recordset.map((r) => r.Codi);
 
@@ -107,8 +119,19 @@ export class customersSilemaService {
             customer.Codi = linkedCodi;
             await this.actualizarCustomer(1, customer, token, database, companyID, tenant, entorno);
 
-            // También buscamos otros posibles clientes con el mismo NIF para mantenerlos sincronizados
-            let sqlFindOthers = `SELECT Codi FROM clients WHERE Nif = '${customer.Nif}' AND Codi != ${linkedCodi} AND Codi NOT IN (SELECT Codi FROM ParamsHw)`;
+            // También buscamos otros posibles clientes con el mismo NIF, sin tocar tiendas ni locations.
+            let sqlFindOthers = `
+              SELECT c.Codi
+              FROM clients c
+              WHERE c.Nif = '${customer.Nif}'
+                AND c.Codi != ${linkedCodi}
+                AND c.Codi NOT IN (SELECT Codi FROM ParamsHw)
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM BC_SincroIds s
+                  WHERE s.TipoDato = 'location'
+                    AND CONVERT(varchar(50), s.IdHit) = CONVERT(varchar(50), c.Codi)
+                )`;
             let queryOthers = await this.sql.runSql(sqlFindOthers, database);
             for (let row of queryOthers.recordset) {
               customer.Codi = row.Codi;
@@ -167,11 +190,25 @@ export class customersSilemaService {
   }
   async actualizarCustomer(accion, customer, token, database, companyID, tenant, entorno) {
     try {
-      // Checkear si el cliente es una tienda (ParamsHw)
-      let sqlCheckTienda = `SELECT Codi FROM ParamsHw WHERE Codi = ${customer.Codi}`;
-      let queryTienda = await this.sql.runSql(sqlCheckTienda, database);
-      if (queryTienda.recordset.length > 0) {
-        console.log(`El Codi ${customer.Codi} es una tienda (ParamsHw). Se omite el update de datos de cliente.`);
+      // Última barrera de seguridad: aunque el Codi llegue por un vínculo antiguo o por
+      // otra ruta, nunca actualizamos como customer una tienda ni un location.
+      let sqlCheckProtected = `
+        SELECT TOP 1 Motivo
+        FROM (
+          SELECT 'ParamsHw' AS Motivo
+          FROM ParamsHw
+          WHERE Codi = ${customer.Codi}
+
+          UNION ALL
+
+          SELECT 'location' AS Motivo
+          FROM BC_SincroIds
+          WHERE TipoDato = 'location'
+            AND CONVERT(varchar(50), IdHit) = CONVERT(varchar(50), ${customer.Codi})
+        ) protectedCodes`;
+      let queryProtected = await this.sql.runSql(sqlCheckProtected, database);
+      if (queryProtected.recordset.length > 0) {
+        console.log(`El Codi ${customer.Codi} está protegido como ${queryProtected.recordset[0].Motivo}. Se omite el update de datos de cliente.`);
         await this.marcaProcesado(customer.IdBc, token, companyID, tenant, entorno);
         return;
       }
